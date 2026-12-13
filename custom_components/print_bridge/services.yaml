@@ -299,7 +299,8 @@ check_printer_capabilities:
   description: >-
     Query the selected target printer with IPP Get-Printer-Attributes and show
     the document formats it accepts.  The same capability data is used to choose
-    whether Print Bridge sends PDF directly or converts PDF to PWG Raster.
+    whether Print Bridge sends PDF directly or converts PDF to Apple Raster (URF),
+    PWG Raster or JPEG.
 
 check_signal_groups:
   name: Check Signal Groups

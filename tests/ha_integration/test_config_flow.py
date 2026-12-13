@@ -434,6 +434,7 @@ async def test_options_flow_persists_all_fields(
         "booklet_patterns": "Programme\nBulletin",
         "auto_delete": False,
         "queue_folder": "/tmp/q2",
+        "raster_format": "urf",
         "schedule_enabled": True,
         "schedule_start": "09:00",
         "schedule_end": "17:30",
@@ -448,6 +449,7 @@ async def test_options_flow_persists_all_fields(
     assert entry.options["booklet_patterns"] == ["Programme", "Bulletin"]
     assert entry.options["duplex_mode"] == "one-sided"
     assert entry.options["auto_delete"] is False
+    assert entry.options["raster_format"] == "urf"
     assert entry.options["schedule_enabled"] is True
     assert entry.options["schedule_start"] == "09:00"
     assert entry.options["schedule_end"] == "17:30"

@@ -68,7 +68,7 @@ Home Assistant automations stay simple.
 | **Booklets and folded handouts** | Detect filename patterns or mail parameters, reorder pages for saddle-stitch booklet printing, force short-edge duplex, and request landscape fitting. |
 | **Invoices, bank letters, receipts** | Print selected senders one-sided or duplex, then mark mail as read, move it to an archive folder, or leave it untouched. |
 | **Multiple attachments in one email** | Convert and merge matching attachments into one job so the printer receives fewer submissions and prints faster. |
-| **Direct AirPrint printer without CUPS** | Send IPP directly to modern printers; when PDF is not supported, convert internally to PWG Raster or JPEG. |
+| **Direct AirPrint printer without CUPS** | Send IPP directly to modern printers; when PDF is not supported, convert internally to Apple Raster (URF), PWG Raster or JPEG. Printers that go offline are retried automatically. |
 | **Legacy or USB printer via CUPS** | Let CUPS handle drivers while Print Bridge handles mail rules, queueing, conversion, audit, and Home Assistant controls. |
 | **Quiet-hours printing** | Hold jobs outside allowed days/hours or a custom HA template gate, then flush them when the window opens. |
 | **Unreliable/busy printers** | Queue jobs when the printer reports `server-error-busy`, poll readiness, and resend when it is available. |
@@ -223,9 +223,13 @@ For any AirPrint / IPP-capable printer on your network (including most Canon PIX
 | Direct IPP Printer URL | `http://printer.local/ipp/print` or `ipp://printer.local/ipp/print` |
 
 The integration sends an IPP `Print-Job` packet directly to the printer. Modern
-AirPrint printers usually accept PDF natively; if a direct IPP printer advertises
-only PWG Raster or JPEG, Print Bridge converts the internal PDF to the accepted
-format before submission. Leave the CUPS fields empty.
+AirPrint printers usually accept PDF natively; if a direct IPP printer does not
+accept PDF, Print Bridge converts the internal PDF to Apple Raster (URF, which
+every AirPrint printer must accept), PWG Raster or JPEG before submission. If the
+printer is asleep or offline the job is queued and retried instead of failing.
+Leave the CUPS fields empty. See
+[Direct IPP formats and offline printers](docs/direct-ipp-formats-and-offline.md)
+for the details.
 
 #### Option B — Via CUPS
 
@@ -277,7 +281,8 @@ The form shows a live hint: *"Your IMAP integrations monitor: INBOX (print@examp
 | **Booklet Patterns** | *(empty)* | Filename substrings that trigger booklet page reordering. |
 | **Delete after printing** | On | Remove successfully printed queue-folder files. If off, printed files are remembered and not reprinted unless modified. |
 | **Print Queue Folder** | `/media/print_queue` | Drop supported files here for folder-to-printer intake. Also used by the queue-depth sensor and `clear_queue`. |
-| **Raster DPI** | `150` | Used only when direct IPP printing must convert PDFs to PWG Raster/JPEG. Lower values are faster and create smaller jobs. |
+| **Raster DPI** | `150` | Used only when direct IPP printing must convert PDFs to URF, PWG Raster or JPEG. Lower values are faster and create smaller jobs. URF jobs use the nearest resolution the printer advertises. |
+| **Raster format** | `auto` | Format used when a direct IPP printer rejects PDF: `auto` prefers Apple Raster (URF), then PWG Raster, then JPEG; `pwg` tries PWG Raster first; `urf` keeps the URF-first order. |
 | **Default Print Type** | Normal | Named profile used for pending Signal jobs before confirmation. Built-ins: `normal`, `simplex`, `duplex`, `booklet`, `draft`. |
 | **Custom Print Types** | *(empty)* | Optional profile lines. Example: `weekly=booklet=true copies=2 media=a4`. |
 | **Enable Signal intake** | Off | Receive Signal document attachments from the configured module. Runtime intake remains off until the configured Signal REST URL/account answer successfully. Nothing prints automatically; each received document waits for confirmation. |

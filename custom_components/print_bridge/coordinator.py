@@ -66,6 +66,7 @@ from .const import (
     CONF_PRINT_TYPES,
     CONF_QUEUE_FOLDER,
     CONF_RASTER_DPI,
+    CONF_RASTER_FORMAT,
     CONF_REVERSE_ORDER,
     CONF_SIGNAL_ACCOUNT,
     CONF_SIGNAL_ALLOWED_GROUP_IDS,
@@ -96,6 +97,9 @@ from .const import (
     DEFAULT_NOTIFY_ON_SUCCESS,
     DEFAULT_QUEUE_FOLDER,
     DEFAULT_RASTER_DPI,
+    DEFAULT_RASTER_FORMAT,
+    RASTER_FORMAT_PWG,
+    RASTER_FORMAT_URF,
     DEFAULT_REVERSE_ORDER,
     DEFAULT_SIGNAL_ACCOUNT,
     DEFAULT_SIGNAL_ALLOWED_GROUP_IDS,
@@ -147,7 +151,14 @@ from .print_handler import (
     parse_ipp_response_status,
     sanitize_ipp_job_name,
 )
-from .raster_converter import convert_pdf_to_jpeg, convert_pdf_to_pwg_raster
+from .raster_converter import (
+    convert_pdf_to_jpeg,
+    convert_pdf_to_pwg_raster,
+    convert_pdf_to_urf,
+    parse_urf_supported,
+    select_urf_color_type,
+    select_urf_dpi,
+)
 from .signal_client import (
     SignalAttachment,
     SignalMessage,
@@ -247,6 +258,10 @@ def _decode_mime_filename(value: str) -> str:
         return sanitize_ipp_job_name(decoded)
     except Exception:
         return sanitize_ipp_job_name(value)
+
+
+class PrinterUnreachableError(RuntimeError):
+    """The direct IPP printer could not be reached (asleep, off, or offline)."""
 
 
 def _describe_exception(exc: BaseException) -> str:
@@ -630,6 +645,8 @@ class PrinterCapabilities:
     pwg_raster_types: list[str] = field(default_factory=list)
     pwg_raster_resolutions: list[str] = field(default_factory=list)
     pwg_sheet_back: str | None = None
+    urf_supported: list[str] = field(default_factory=list)
+    print_color_modes: list[str] = field(default_factory=list)
     sides_supported: list[str] = field(default_factory=list)
     printer_is_accepting_jobs: bool | None = None
     printer_state: str | None = None
@@ -638,6 +655,11 @@ class PrinterCapabilities:
     selected_document_format: str | None = None
     conversion_required: bool = False
     error: str | None = None
+    unreachable: bool = False
+
+    @property
+    def urf_format_supported(self) -> bool:
+        return "image/urf" in self.document_formats
 
     @property
     def pdf_supported(self) -> bool:
@@ -658,6 +680,8 @@ class PrinterCapabilities:
             "pwg_raster_types": list(self.pwg_raster_types),
             "pwg_raster_resolutions": list(self.pwg_raster_resolutions),
             "pwg_sheet_back": self.pwg_sheet_back,
+            "urf_supported": list(self.urf_supported),
+            "print_color_modes": list(self.print_color_modes),
             "sides_supported": list(self.sides_supported),
             "printer_is_accepting_jobs": self.printer_is_accepting_jobs,
             "printer_state": self.printer_state,
@@ -667,7 +691,9 @@ class PrinterCapabilities:
             "conversion_required": self.conversion_required,
             "pdf_supported": self.pdf_supported,
             "pwg_supported": self.pwg_supported,
+            "urf_format_supported": self.urf_format_supported,
             "error": self.error,
+            "unreachable": self.unreachable,
         }
 
 
@@ -952,6 +978,16 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
         return _normalise_raster_dpi(
             self._entry.options.get(CONF_RASTER_DPI, DEFAULT_RASTER_DPI)
         )
+
+    @property
+    def _raster_format(self) -> str:
+        """Preferred raster format for direct IPP conversion (auto, urf, pwg)."""
+        value = str(
+            self._entry.options.get(CONF_RASTER_FORMAT, DEFAULT_RASTER_FORMAT)
+        ).strip().lower()
+        if value in {DEFAULT_RASTER_FORMAT, RASTER_FORMAT_URF, RASTER_FORMAT_PWG}:
+            return value
+        return DEFAULT_RASTER_FORMAT
 
     @property
     def _reverse_order(self) -> bool:
@@ -2559,7 +2595,8 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
             title = "Print Bridge — Queued for retry"
             message = (
                 f"**{result.filename}**\n"
-                "Printer is busy; Print Bridge will poll it and resend the job."
+                "Printer is busy or unreachable; Print Bridge will poll it and "
+                "resend the job when it is ready."
             )
             if result.sender:
                 message += f"\nFrom: {result.sender}"
@@ -3987,6 +4024,7 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
         if (
             not force
             and self._printer_capabilities is not None
+            and not self._printer_capabilities.unreachable
             and self._capabilities_checked_at is not None
             and datetime.now() - self._capabilities_checked_at < _CAPABILITIES_TTL
         ):
@@ -4017,7 +4055,10 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
                 endpoint=self._ipp_endpoint,
                 printer_uri=self._printer_uri,
                 selected_document_format="application/pdf",
-                error=str(exc),
+                error=_describe_exception(exc),
+                unreachable=isinstance(
+                    exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError)
+                ),
             )
         else:
             document_formats = attrs.get("document-format-supported", [])
@@ -4042,6 +4083,8 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
                 pwg_sheet_back=_first_or_none(
                     attrs.get("pwg-raster-document-sheet-back", [])
                 ),
+                urf_supported=attrs.get("urf-supported", []),
+                print_color_modes=attrs.get("print-color-mode-supported", []),
                 sides_supported=attrs.get("sides-supported", []),
                 printer_is_accepting_jobs=_first_bool(
                     attrs.get("printer-is-accepting-jobs", [])
@@ -4157,10 +4200,63 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
                     sides=sides,
                     status=error,
                 )
+        def _unreachable_result(
+            error: str, *, document_format: str | None = None
+        ) -> PrintJobResult:
+            """Queue the job for retry (first attempt) or report it unreachable."""
+            status_code = "printer-unreachable"
+            status = error
+            success = False
+            if _queue_on_busy:
+                self._queue_printer_busy_job(
+                    BusyPrintJob(
+                        filename=filename,
+                        pdf_data=source_pdf_data,
+                        duplex_mode=duplex_mode,
+                        booklet=booklet,
+                        copies=copies,
+                        collate=collate,
+                        orientation=orientation,
+                        media=media,
+                        raster_dpi=raster_dpi,
+                        reverse_order=effective_reverse_order,
+                    )
+                )
+                logger.warning(
+                    "Printer unreachable for '%s'; queued for retry: %s",
+                    filename,
+                    error,
+                )
+                status_code = "queued-busy"
+                status = "printer unreachable; queued for retry when it is back online"
+                success = True
+            else:
+                logger.error("Printer unreachable for '%s': %s", filename, error)
+            return PrintJobResult(
+                filename=filename,
+                success=success,
+                error=None if success else error,
+                duplex=duplex_mode,
+                booklet=booklet,
+                copies=effective_copies,
+                collate=effective_collate,
+                orientation=effective_orientation,
+                media=effective_media,
+                raster_dpi=effective_raster_dpi,
+                reverse_order=effective_reverse_order,
+                reverse_order_applied=reverse_order_applied,
+                sides=sides,
+                document_format=document_format,
+                status_code=status_code,
+                status=status,
+            )
+
         try:
             document_format, document_data = await self._async_prepare_document_for_printing(
                 pdf_data, sides, raster_dpi=effective_raster_dpi
             )
+        except PrinterUnreachableError as exc:
+            return _unreachable_result(str(exc))
         except Exception as exc:
             error = _describe_exception(exc)
             logger.error("Document conversion failed for '%s': %s", filename, error)
@@ -4179,6 +4275,10 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
             if document_format in {"image/pwg-raster", "image/jpeg"}
             else None
         )
+        if document_format == "image/urf" and self._printer_capabilities is not None:
+            reported_raster_dpi = self._urf_settings(
+                self._printer_capabilities, effective_raster_dpi
+            )[0]
 
         packet = build_ipp_packet(
             self._printer_uri,
@@ -4360,6 +4460,10 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
                 f"{_describe_exception(exc)} while POSTing to {self._ipp_endpoint} "
                 f"(timeout={_PRINT_JOB_TIMEOUT_SECONDS}s)"
             )
+            if isinstance(exc, aiohttp.ClientConnectorError) and self._is_direct_mode:
+                # Nothing reached the printer (asleep, off, or off the network),
+                # so the job can be retried safely without risking a duplicate.
+                return _unreachable_result(error, document_format=document_format)
             logger.error("Network error printing '%s': %s", filename, error)
             return PrintJobResult(
                 filename=filename, success=False, error=error,
@@ -4444,7 +4548,11 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
                     reverse_order=job.reverse_order,
                     _queue_on_busy=False,
                 )
-                if result.status_code in {"IPP 0x0506", "IPP 0x0507"}:
+                if result.status_code in {
+                    "IPP 0x0506",
+                    "IPP 0x0507",
+                    "printer-unreachable",
+                }:
                     if job.attempts >= _PRINTER_BUSY_QUEUE_MAX_ATTEMPTS:
                         result.error = (
                             result.error or "printer busy retry limit reached"
@@ -4486,14 +4594,46 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
         return True
 
     def _select_document_format(self, document_formats: list[str]) -> tuple[str, bool]:
-        """Choose the document format Print Bridge should send."""
+        """Choose the document format Print Bridge should send.
+
+        PDF is used whenever the printer accepts it.  Otherwise the PDF is
+        rasterised: Apple Raster (URF) is preferred because every AirPrint
+        printer must accept it, then PWG Raster, then JPEG.  The
+        raster_format option can pin "pwg" (PWG Raster first) or "urf".
+        """
         if "application/pdf" in document_formats or not self._is_direct_mode:
             return "application/pdf", False
-        if "image/pwg-raster" in document_formats:
-            return "image/pwg-raster", True
+        urf = "image/urf" in document_formats
+        pwg = "image/pwg-raster" in document_formats
+        if self._raster_format == RASTER_FORMAT_PWG:
+            order = [("image/pwg-raster", pwg), ("image/urf", urf)]
+        else:
+            order = [("image/urf", urf), ("image/pwg-raster", pwg)]
+        for document_format, available in order:
+            if available:
+                return document_format, True
         if "image/jpeg" in document_formats:
             return "image/jpeg", True
         return "application/pdf", False
+
+    def _urf_settings(
+        self, capabilities: PrinterCapabilities, raster_dpi: int | None
+    ) -> tuple[int, str]:
+        """Return the (dpi, colour type) for a URF job on this printer.
+
+        The DPI is snapped to a resolution the printer advertises in
+        urf-supported; colour falls back to gray for monochrome printers.
+        """
+        urf = parse_urf_supported(capabilities.urf_supported)
+        requested = _normalise_raster_dpi(
+            raster_dpi if raster_dpi is not None else self._raster_dpi
+        )
+        modes = capabilities.print_color_modes
+        monochrome_only = bool(modes) and "color" not in modes and "auto" not in modes
+        return (
+            select_urf_dpi(requested, urf.resolutions),
+            select_urf_color_type(urf, monochrome_only=monochrome_only),
+        )
 
     async def _async_prepare_document_for_printing(
         self, pdf_data: bytes, sides: str, raster_dpi: int | None = None
@@ -4503,9 +4643,26 @@ class AutoPrintCoordinator(DataUpdateCoordinator[AutoPrintData]):
             return "application/pdf", pdf_data
 
         capabilities = await self.async_check_printer_capabilities(force=False)
+        if capabilities.unreachable:
+            raise PrinterUnreachableError(
+                "Printer is unreachable (it may be asleep or offline): "
+                f"{capabilities.error}"
+            )
         document_format = capabilities.selected_document_format or "application/pdf"
         if document_format == "application/pdf":
             return document_format, pdf_data
+        if document_format == "image/urf":
+            dpi, color_type = self._urf_settings(capabilities, raster_dpi)
+            urf_data = await self.hass.async_add_executor_job(
+                partial(
+                    convert_pdf_to_urf,
+                    pdf_data,
+                    sides,
+                    dpi=dpi,
+                    color_type=color_type,
+                )
+            )
+            return document_format, urf_data
         if document_format == "image/pwg-raster":
             color_type = (
                 "srgb_8"

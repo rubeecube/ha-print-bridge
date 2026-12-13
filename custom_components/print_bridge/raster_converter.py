@@ -2,13 +2,16 @@
 
 Direct IPP printers often do not accept PDF bytes even when they support
 AirPrint.  Many of those printers accept PWG Raster, which is a compressed
-CUPS/PWG raster stream containing rendered page bitmaps.
+CUPS/PWG raster stream containing rendered page bitmaps.  AirPrint printers
+are additionally required to accept Apple Raster (URF), which is also
+supported here.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO
+import re
 import struct
 
 from PIL import Image
@@ -261,3 +264,253 @@ def _page_size_name(width_pt: float, height_pt: float) -> str:
         if abs(width_pt - expected_height) <= 4 and abs(height_pt - expected_width) <= 4:
             return name
     return "custom"
+
+
+# ---------------------------------------------------------------------------
+# Apple Raster (URF / "UNIRAST") output for AirPrint printers
+# ---------------------------------------------------------------------------
+#
+# AirPrint requires every printer to accept `image/urf`, so some printers (notably
+# laser models that advertise PWG Raster but reject it in practice) only print
+# reliably with URF.  The file layout is:
+#
+#   file header : b"UNIRAST\0" + uint32 page count (big endian)
+#   per page    : 32-byte page header followed by the compressed rows
+#
+# Rows use the same PackBits-like scheme as PWG Raster, with one leading
+# "line repeat" byte (additional copies of this row, 0-255) followed by
+# pixel-unit codes: 0-127 repeat the next pixel n+1 times, 129-255 copy
+# 257-n literal pixels.
+
+_URF_MAGIC = b"UNIRAST\x00"
+_URF_PAGE_HEADER_LEN = 32
+_URF_CSPACE_SGRAY = 0
+_URF_CSPACE_SRGB = 1
+_URF_DEFAULT_DPI = 300
+
+# Colour tokens that may appear in the IPP `urf-supported` attribute.
+_URF_RGB_TOKENS = ("SRGB24",)
+_URF_GRAY_TOKENS = ("W8",)
+
+
+@dataclass(frozen=True)
+class UrfCapabilities:
+    """Rendering capabilities parsed from an IPP `urf-supported` attribute."""
+
+    supports_srgb: bool = True
+    supports_gray: bool = True
+    resolutions: tuple[int, ...] = ()
+
+
+def parse_urf_supported(values: list[str] | tuple[str, ...] | None) -> UrfCapabilities:
+    """Parse `urf-supported` keywords such as `SRGB24`, `W8`, `RS300-600`.
+
+    An empty or missing attribute yields permissive defaults (sRGB and gray,
+    unknown resolutions) so that a printer which advertises `image/urf` without
+    the companion attribute is still usable.
+    """
+    tokens = [str(value).strip().upper() for value in (values or []) if str(value).strip()]
+    if not tokens:
+        return UrfCapabilities()
+    resolutions: set[int] = set()
+    for token in tokens:
+        if token.startswith("RS"):
+            for part in token[2:].split("-"):
+                if part.isdigit() and int(part) > 0:
+                    resolutions.add(int(part))
+    return UrfCapabilities(
+        supports_srgb=any(token in tokens for token in _URF_RGB_TOKENS),
+        supports_gray=any(token in tokens for token in _URF_GRAY_TOKENS),
+        resolutions=tuple(sorted(resolutions)),
+    )
+
+
+def select_urf_dpi(requested_dpi: int, resolutions: tuple[int, ...] | list[int]) -> int:
+    """Pick the rendering DPI for a URF job.
+
+    URF printers only accept the resolutions they advertise.  Use the lowest
+    advertised resolution that is at least `requested_dpi`, otherwise the highest
+    advertised one.  Without any advertised resolution, fall back to the
+    requested value.
+    """
+    supported = sorted(int(value) for value in resolutions if int(value) > 0)
+    if not supported:
+        return requested_dpi
+    for value in supported:
+        if value >= requested_dpi:
+            return value
+    return supported[-1]
+
+
+def select_urf_color_type(
+    capabilities: UrfCapabilities, *, monochrome_only: bool = False
+) -> str:
+    """Return `srgb_8` or `sgray_8` for a URF job.
+
+    Gray is preferred for monochrome printers because it renders three times
+    smaller at high resolution; otherwise colour is used when advertised.
+    """
+    if capabilities.supports_gray and (monochrome_only or not capabilities.supports_srgb):
+        return "sgray_8"
+    if capabilities.supports_srgb:
+        return "srgb_8"
+    return "sgray_8"
+
+
+def convert_pdf_to_urf(
+    pdf_data: bytes,
+    sides: str,
+    *,
+    dpi: int = _URF_DEFAULT_DPI,
+    color_type: str = "srgb_8",
+) -> bytes:
+    """Render a PDF and encode it as Apple Raster (`image/urf`)."""
+    import pypdfium2 as pdfium
+
+    if dpi <= 0:
+        raise ValueError("dpi must be positive")
+    if color_type not in {"srgb_8", "sgray_8"}:
+        raise ValueError(f"Unsupported URF raster type: {color_type}")
+
+    document = pdfium.PdfDocument(pdf_data)
+    page_count = len(document)
+    if page_count == 0:
+        raise ValueError("PDF contains no pages")
+
+    out = BytesIO()
+    out.write(_URF_MAGIC)
+    out.write(struct.pack(">I", page_count))
+
+    scale = dpi / 72.0
+    bpp = 3 if color_type == "srgb_8" else 1
+    for page_index in range(page_count):
+        page = document[page_index]
+        width_pt, height_pt = page.get_size()
+        bitmap = page.render(scale=scale)
+        image = _prepare_page_image(bitmap.to_pil(), color_type)
+        image = _fit_to_page_pixels(image, width_pt, height_pt, dpi)
+        out.write(
+            _build_urf_page_header(
+                width_px=image.width,
+                height_px=image.height,
+                dpi=dpi,
+                color_type=color_type,
+                sides=sides,
+            )
+        )
+        out.write(_encode_urf_rows(image.tobytes(), image.width, image.height, bpp))
+    return out.getvalue()
+
+
+def _fit_to_page_pixels(
+    image: Image.Image, width_pt: float, height_pt: float, dpi: int
+) -> Image.Image:
+    """Trim or pad a rendered page to the exact pixel size of its media.
+
+    The renderer rounds partial pixels up, which can add a stray row or column
+    (for example 1651 instead of 1650 rows for Letter at 150 DPI).  URF carries
+    no media name, so printers infer the paper size from pixels and DPI and an
+    off-by-one page can miss the intended size.
+    """
+    width_px = max(1, round(width_pt * dpi / 72.0))
+    height_px = max(1, round(height_pt * dpi / 72.0))
+    if (image.width, image.height) == (width_px, height_px):
+        return image
+    fill = 255 if image.mode == "L" else (255, 255, 255)
+    fitted = Image.new(image.mode, (width_px, height_px), fill)
+    fitted.paste(image.crop((0, 0, width_px, height_px)), (0, 0))
+    return fitted
+
+
+def _build_urf_page_header(
+    *,
+    width_px: int,
+    height_px: int,
+    dpi: int,
+    color_type: str,
+    sides: str,
+) -> bytes:
+    srgb = color_type == "srgb_8"
+    if sides == "two-sided-long-edge":
+        duplex = 2
+    elif sides == "two-sided-short-edge":
+        duplex = 3
+    else:
+        duplex = 1
+    return struct.pack(
+        ">BBBBIIIIII",
+        24 if srgb else 8,
+        _URF_CSPACE_SRGB if srgb else _URF_CSPACE_SGRAY,
+        duplex,
+        0,  # print quality: printer default
+        0,  # reserved
+        0,  # reserved
+        width_px,
+        height_px,
+        dpi,
+        0,  # reserved
+    ) + b"\x00" * 4
+
+
+def _encode_urf_rows(raw: bytes, width_px: int, height_px: int, bpp: int) -> bytes:
+    """Compress a page of rows, folding runs of identical rows (max 256)."""
+    row_len = width_px * bpp
+    out = bytearray()
+    previous: bytes | None = None
+    repeat = 0
+    for row_start in range(0, row_len * height_px, row_len):
+        row = raw[row_start: row_start + row_len]
+        if previous is not None and row == previous and repeat < 255:
+            repeat += 1
+            continue
+        if previous is not None:
+            out.append(repeat)
+            out.extend(_pack_urf_pixels(previous, bpp))
+        previous = row
+        repeat = 0
+    if previous is not None:
+        out.append(repeat)
+        out.extend(_pack_urf_pixels(previous, bpp))
+    return bytes(out)
+
+
+_URF_RUN_PATTERNS = {
+    1: re.compile(rb"(.)\1*", re.DOTALL),
+    3: re.compile(rb"(...)\1*", re.DOTALL),
+}
+
+
+def _pack_urf_pixels(row: bytes, bpp: int) -> bytes:
+    """PackBits-encode one row in pixel units (without the line-repeat byte)."""
+    if len(row) % bpp:
+        raise ValueError("Row length must be a multiple of bytes per pixel")
+    out = bytearray()
+    literal = bytearray()
+    literal_count = 0
+
+    def flush_literal() -> None:
+        nonlocal literal_count
+        if literal_count:
+            # A lone pixel is a run of one (code 0); 257 - 1 would overflow.
+            out.append(0 if literal_count == 1 else 257 - literal_count)
+            out.extend(literal)
+            literal.clear()
+            literal_count = 0
+
+    for match in _URF_RUN_PATTERNS[bpp].finditer(row):
+        pixel = match.group(1)
+        count = (match.end() - match.start()) // bpp
+        if count == 1:
+            literal.extend(pixel)
+            literal_count += 1
+            if literal_count == 128:
+                flush_literal()
+            continue
+        flush_literal()
+        while count > 0:
+            chunk = min(count, 128)
+            out.append(chunk - 1)
+            out.extend(pixel)
+            count -= chunk
+    flush_literal()
+    return bytes(out)
