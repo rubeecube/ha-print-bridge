@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Apple Raster (`image/urf`) for direct IPP printers** — printers that reject PDF (and sometimes PWG Raster) now receive an AirPrint-compatible URF stream. The resolution is snapped to the printer's advertised `urf-supported` values, monochrome printers receive 8-bit gray pages, and the duplex mode is carried in the page header.
+- **Raster format option** — `auto` (default, URF then PWG Raster then JPEG), `urf` or `pwg` (PWG Raster first).
+- Printer capability data, the capability sensor and the service attributes now include `urf_supported`, `print_color_modes` and `unreachable`.
+- New guide: [Direct IPP formats and offline printers](docs/direct-ipp-formats-and-offline.md).
+
+### Changed
+
+- Direct IPP printers that advertise both URF and PWG Raster now receive URF by default. Set **Raster format** to `pwg` to keep the previous order.
+- A printer that is asleep or offline no longer receives a PDF fallback, and an unreachable capability query is no longer cached for an hour. Such jobs are queued in the existing busy-printer retry queue and resent when the printer answers; a refused connection during submission is queued the same way.
+
+---
+
 ## [0.1.33] — 2026-10-28
 
 ### Added

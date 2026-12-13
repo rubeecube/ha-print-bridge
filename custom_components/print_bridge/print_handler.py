@@ -169,6 +169,8 @@ _REQUESTED_CAPABILITY_ATTRIBUTES = (
     "pwg-raster-document-type-supported",
     "pwg-raster-document-resolution-supported",
     "pwg-raster-document-sheet-back",
+    "urf-supported",
+    "print-color-mode-supported",
     "sides-supported",
     "printer-is-accepting-jobs",
     "printer-state",
